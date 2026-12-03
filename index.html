@@ -900,6 +900,7 @@ body.dark-mode .clean-table td{background:#111b21;color:#e9edef;border-color:#2a
 <input type="file" id="quarterExcelFileInput" accept=".xlsx,.xls,.csv" multiple style="display:none">
 <input type="file" id="kaffalaFileInput" accept=".xlsx,.xls,.csv" style="display:none">
 <input type="file" id="projectTemplateFileInput" accept=".xlsx,.xls" style="display:none">
+<input type="file" id="jsonBackupFileInput" accept=".json" style="display:none">
 
 <!-- MORE MENU -->
 <div id="moreMenu" class="more-menu">
@@ -989,6 +990,114 @@ body.dark-mode .clean-table td{background:#111b21;color:#e9edef;border-color:#2a
 <div id="toast" class="toast"></div>
 
 <script>
+const FIREBASE_CONFIG = {
+    apiKey: "AIzaSyDALOm1tT1iy-6o6KLkzs3pVug9O4bjopA",
+    authDomain: "oplata-3b1a9.firebaseapp.com",
+    projectId: "oplata-3b1a9",
+    storageBucket: "oplata-3b1a9.firebasestorage.app",
+    messagingSenderId: "612423452614",
+    appId: "1:612423452614:web:5c6625cbb67ef0b33d14c7",
+    measurementId: "G-59X72VENGN"
+};
+const DEFAULT_CLOUD_DB_URL = 'https://oplata-3b1a9-default-rtdb.firebaseio.com';
+const FIRESTORE_DOC_URL = `https://firestore.googleapis.com/v1/projects/${FIREBASE_CONFIG.projectId}/databases/(default)/documents/takrir/store?key=${encodeURIComponent(FIREBASE_CONFIG.apiKey)}`;
+
+window.__takrirKV = {};
+const takrirStore = {
+    _dbPromise: null,
+    _openDB() {
+        if (this._dbPromise) return this._dbPromise;
+        this._dbPromise = new Promise((resolve) => {
+            if (!window.indexedDB) { resolve(null); return; }
+            try {
+                const req = indexedDB.open('TakrirAppData_v1', 1);
+                req.onupgradeneeded = (e) => {
+                    const db = e.target.result;
+                    if (!db.objectStoreNames.contains('kv')) {
+                        db.createObjectStore('kv', { keyPath: 'k' });
+                    }
+                };
+                req.onsuccess = (e) => resolve(e.target.result);
+                req.onerror = () => resolve(null);
+            } catch (e) { resolve(null); }
+        });
+        return this._dbPromise;
+    },
+    async initFromIDB() {
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith('takrir_')) {
+                    window.__takrirKV[k] = localStorage.getItem(k);
+                }
+            }
+        } catch (e) {}
+        const db = await this._openDB();
+        if (!db) return;
+        await new Promise((resolve) => {
+            try {
+                const tx = db.transaction('kv', 'readonly');
+                const req = tx.objectStore('kv').getAll();
+                req.onsuccess = () => {
+                    const rows = req.result || [];
+                    rows.forEach(item => {
+                        if (item && item.k) window.__takrirKV[item.k] = item.v;
+                    });
+                    resolve();
+                };
+                req.onerror = () => resolve();
+            } catch (e) { resolve(); }
+        });
+    },
+    get(key) {
+        if (Object.prototype.hasOwnProperty.call(window.__takrirKV, key)) {
+            return window.__takrirKV[key];
+        }
+        try { return localStorage.getItem(key); } catch (e) { return null; }
+    },
+    set(key, val) {
+        const str = String(val ?? '');
+        window.__takrirKV[key] = str;
+        this._openDB().then(db => {
+            if (!db) return;
+            try {
+                const tx = db.transaction('kv', 'readwrite');
+                tx.objectStore('kv').put({ k: key, v: str });
+            } catch (e) {}
+        });
+        try {
+            if (str.length < 150000) {
+                localStorage.setItem(key, str);
+            } else {
+                localStorage.removeItem(key);
+            }
+        } catch (e) {
+            try { localStorage.removeItem(key); } catch (_) {}
+        }
+    },
+    remove(key) {
+        delete window.__takrirKV[key];
+        this._openDB().then(db => {
+            if (!db) return;
+            try {
+                const tx = db.transaction('kv', 'readwrite');
+                tx.objectStore('kv').delete(key);
+            } catch (e) {}
+        });
+        try { localStorage.removeItem(key); } catch (e) {}
+    },
+    keys() {
+        const set = new Set(Object.keys(window.__takrirKV));
+        try {
+            for (let i = 0; i < localStorage.length; i++) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith('takrir_')) set.add(k);
+            }
+        } catch (e) {}
+        return Array.from(set);
+    }
+};
+
 let takrirYear = Number(localStorage.getItem('takrir_year') || 2026);
 let curatorMode = localStorage.getItem('takrir_curator_mode_v3') || 'assafa';
 if (!['assafa', 'beitzakat'].includes(curatorMode)) curatorMode = 'assafa';
@@ -1838,11 +1947,15 @@ function rebuildQuarterAggregates(data) {
     let totalAmount = 0;
     const names = [];
     const periods = [];
+    const seenFn = new Set();
     files.forEach(f => {
         if (f.fileName) names.push(f.fileName);
         if (f.period && !periods.includes(f.period)) periods.push(f.period);
         totalAmount += Number(f.totalAmount || 0);
         (f.records || []).forEach(rec => {
+            const fnKey = String(rec.file_number || '').trim();
+            if (!fnKey || seenFn.has(fnKey)) return;
+            seenFn.add(fnKey);
             combinedRecords.push({
                 ...rec,
                 _fileId: f.id,
@@ -1860,7 +1973,7 @@ function rebuildQuarterAggregates(data) {
 
 function getQuarterData(q, org = curatorMode) {
     try {
-        const raw = JSON.parse(localStorage.getItem(quarterStorageKey(q, org)) || 'null');
+        const raw = JSON.parse(takrirStore.get(quarterStorageKey(q, org)) || 'null');
         if (raw && (Array.isArray(raw.files) || Array.isArray(raw.records))) {
             if (!Array.isArray(raw.files)) {
                 raw.files = (raw.records && raw.records.length)
@@ -1880,29 +1993,33 @@ function getQuarterData(q, org = curatorMode) {
     return { quarter: q, fileName: '', period: '', totalAmount: 0, records: [], files: [], rawRows: [], headers: [] };
 }
 function saveQuarterData(q, data, org = curatorMode) {
-    localStorage.setItem(quarterStorageKey(q, org), JSON.stringify(data));
+    const compact = { quarter: q, files: Array.isArray(data.files) ? data.files : [] };
+    takrirStore.set(quarterStorageKey(q, org), JSON.stringify(compact));
     updateTabCounters();
+    scheduleCloudAutoPush();
 }
 function getSavedProjects(org = curatorMode) {
     try {
-        const arr = JSON.parse(localStorage.getItem(projectsStorageKey(org)) || '[]');
+        const arr = JSON.parse(takrirStore.get(projectsStorageKey(org)) || '[]');
         return Array.isArray(arr) ? arr : [];
     } catch (e) { return []; }
 }
 function saveSavedProjects(arr, org = curatorMode) {
-    localStorage.setItem(projectsStorageKey(org), JSON.stringify(arr || []));
+    takrirStore.set(projectsStorageKey(org), JSON.stringify(arr || []));
     updateTabCounters();
+    scheduleCloudAutoPush();
 }
 function getKaffalaData(org = curatorMode) {
     try {
-        const raw = JSON.parse(localStorage.getItem(kaffalaStorageKey(org)) || 'null');
+        const raw = JSON.parse(takrirStore.get(kaffalaStorageKey(org)) || 'null');
         if (raw && Array.isArray(raw.records)) return raw;
     } catch (e) {}
     return { fileName: '', updatedAt: '', records: [] };
 }
 function saveKaffalaData(data, org = curatorMode) {
-    localStorage.setItem(kaffalaStorageKey(org), JSON.stringify(data));
+    takrirStore.set(kaffalaStorageKey(org), JSON.stringify(data));
     updateTabCounters();
+    scheduleCloudAutoPush();
 }
 function buildKaffalaLookupMap(org = curatorMode) {
     const kd = getKaffalaData(org);
@@ -2266,7 +2383,27 @@ function updateTabCounters() {
     if (oCnt) oCnt.textContent = uniquePaid.size;
 
     const plusDock = document.getElementById('sidebarPlusDock');
-    if (plusDock) plusDock.style.display = (fileFilter === 'project') ? 'flex' : 'none';
+    const plusHint = plusDock ? plusDock.querySelector('.plus-hint') : null;
+    const plusBtn = document.getElementById('floatingPlus');
+    if (plusDock) {
+        if (fileFilter === 'project') {
+            plusDock.style.display = 'flex';
+            if (plusHint) plusHint.textContent = 'Жаңы проект кошуу (Проект №)';
+            if (plusBtn) {
+                plusBtn.title = 'Жаңы проект кошуу';
+                plusBtn.onclick = openNewProjectModal;
+            }
+        } else if (fileFilter === 'kaffala') {
+            plusDock.style.display = 'flex';
+            if (plusHint) plusHint.textContent = 'Арабча Excel жүктөө';
+            if (plusBtn) {
+                plusBtn.title = 'Арабча Excel жүктөө';
+                plusBtn.onclick = () => document.getElementById('kaffalaFileInput')?.click();
+            }
+        } else {
+            plusDock.style.display = 'none';
+        }
+    }
 }
 
 function handleSidebarSearch() {
@@ -2471,22 +2608,36 @@ document.getElementById('quarterExcelFileInput').addEventListener('change', asyn
         showToast(`⏳ ${curQ}-кварталга ${files.length} файл ачылууда...`);
         const existing = getQuarterData(curQ, curatorMode);
         if (!Array.isArray(existing.files)) existing.files = [];
+        const existingFns = new Set((existing.records || []).map(r => String(r.file_number || '').trim()).filter(Boolean));
         let addedCount = 0;
         let addedRecords = 0;
+        let skippedDuplicates = 0;
         for (const file of files) {
             const decBuf = await getDecryptedArrayBuffer(file);
             const wb = XLSX.read(decBuf, { type: 'array', cellDates: false, raw: false });
             const parsed = parseQuarterWorkbook(wb, file.name, curQ);
+            const uniqueRecords = [];
+            let uniqueSum = 0;
+            for (const rec of parsed.records) {
+                const fnKey = String(rec.file_number || '').trim();
+                if (!fnKey || existingFns.has(fnKey)) {
+                    skippedDuplicates++;
+                    continue;
+                }
+                existingFns.add(fnKey);
+                uniqueRecords.push(rec);
+                uniqueSum += Number(rec.amount || 0);
+            }
             existing.files.push({
                 id: 'qf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
                 fileName: parsed.fileName,
                 period: parsed.period,
                 uploadedAt: new Date().toLocaleString('ky-KG'),
-                totalAmount: parsed.totalAmount,
-                records: parsed.records
+                totalAmount: uniqueSum,
+                records: uniqueRecords
             });
             addedCount++;
-            addedRecords += parsed.records.length;
+            addedRecords += uniqueRecords.length;
             if (/\.xlsx$/i.test(file.name) && !getBinaryTemplateMeta(curatorMode)) {
                 await saveBinaryTemplateToIDB(curatorMode, takrirYear, file.name, decBuf);
             }
@@ -2495,7 +2646,8 @@ document.getElementById('quarterExcelFileInput').addEventListener('change', asyn
         saveQuarterData(curQ, existing, curatorMode);
         renderExcelQuartersSidebar();
         renderQuarterWorkspace();
-        showToast(`✅ ${curQ}-кварталга ${addedCount} файл кошулду (+${addedRecords} жазуу, жалпы ${existing.files.length} файл)`);
+        const dupMsg = skippedDuplicates > 0 ? ` (${skippedDuplicates} кайталанган файл № алынган жок)` : '';
+        showToast(`✅ ${curQ}-кварталга ${addedCount} файл кошулду (+${addedRecords} жазуу)${dupMsg}`);
     } catch (err) {
         showToast('❌ Ката: ' + (err.message || ''));
     }
@@ -2513,7 +2665,7 @@ async function deleteQuarterSingleFile(q, fileId) {
     if (!(await showInPageConfirm(`«${target.fileName}» файлын ${q}-кварталдан өчүрөсүзбү?`))) return;
     qd.files = qd.files.filter(f => f.id !== fileId);
     if (qd.files.length === 0) {
-        localStorage.removeItem(quarterStorageKey(q, curatorMode));
+        takrirStore.remove(quarterStorageKey(q, curatorMode));
     } else {
         rebuildQuarterAggregates(qd);
         saveQuarterData(q, qd, curatorMode);
@@ -2547,7 +2699,7 @@ async function deleteQuarterData(q) {
         return;
     }
     if (!(await showInPageConfirm(`${q}-кварталдагы бардык файлдарды өчүрөсүзбү?`))) return;
-    localStorage.removeItem(quarterStorageKey(q, curatorMode));
+    takrirStore.remove(quarterStorageKey(q, curatorMode));
     activeQuarterFileId = 'all';
     updateTabCounters();
     renderExcelQuartersSidebar();
@@ -2825,7 +2977,7 @@ async function sendKaffalaResultsToProject() {
 
 async function deleteKaffalaData() {
     if (!(await showInPageConfirm(`${getOrgLabel(curatorMode)} — رقم الكفالة базасын өчүрөсүзбү?`))) return;
-    localStorage.removeItem(kaffalaStorageKey(curatorMode));
+    takrirStore.remove(kaffalaStorageKey(curatorMode));
     window.__kaffalaMultiResultRows = [];
     updateTabCounters();
     renderKaffalaSidebar();
@@ -2888,21 +3040,27 @@ function buildQuarterInfoMap(org = curatorMode) {
 function resolveProjectChildrenFromNumbers(numbersList, org = curatorMode) {
     const kafMap = buildKaffalaLookupMap(org);
     const qMap = buildQuarterInfoMap(org);
+    const seenInternal = new Set();
+    const out = [];
 
-    return numbersList.map(rawCode => {
+    numbersList.forEach(rawCode => {
         const code = String(rawCode || '').trim();
+        if (!code) return;
         const kafInfo = kafMap.get(code) || null;
         const resolvedFn = (kafInfo && kafInfo.file_number) ? kafInfo.file_number : code;
+        if (seenInternal.has(resolvedFn)) return;
+        seenInternal.add(resolvedFn);
         const qInfo = qMap.get(resolvedFn) || {};
-        return {
+        out.push({
             kaffala_no: kafInfo ? kafInfo.kaffala_no : '',
             internal_no: resolvedFn,
             child_name: kafInfo ? kafInfo.child_name : '',
             payment_account: qInfo.payment_account || '',
             name: qInfo.name || '',
             surname: qInfo.surname || ''
-        };
+        });
     });
+    return out;
 }
 
 function parseProjectEntriesWithOptionalAmounts(rawText, globalAmountRaw) {
@@ -3291,33 +3449,6 @@ async function encryptXlsxWithAgilePassword(plaintextArrayBuffer, passwordStr) {
         secretKey
     );
 
-    const xmlStr =
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
-        '<encryption xmlns="http://schemas.microsoft.com/office/2006/encryption" ' +
-        'xmlns:p="http://schemas.microsoft.com/office/2006/keyEncryptor/password">' +
-        `<keyData saltSize="16" blockSize="16" keyBits="256" hashSize="64" ` +
-        `cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512" ` +
-        `saltValue="${uint8ToBase64(saltData)}"/>` +
-        '<keyEncryptors>' +
-        '<keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">' +
-        `<p:encryptedKey spinCount="${spinCount}" saltSize="16" blockSize="16" keyBits="256" hashSize="64" ` +
-        `cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512" ` +
-        `saltValue="${uint8ToBase64(saltKey)}" ` +
-        `encryptedVerifierHashInput="${uint8ToBase64(encVerifierInput)}" ` +
-        `encryptedVerifierHashValue="${uint8ToBase64(encVerifierValue)}" ` +
-        `encryptedKeyValue="${uint8ToBase64(encKeyValue)}"/>` +
-        '</keyEncryptor>' +
-        '</keyEncryptors>' +
-        '</encryption>';
-
-    const xmlBytes = new TextEncoder().encode(xmlStr);
-    const encInfo = new Uint8Array(8 + xmlBytes.length);
-    const eiView = new DataView(encInfo.buffer);
-    eiView.setUint16(0, 4, true);
-    eiView.setUint16(2, 4, true);
-    eiView.setUint32(4, 0x40, true);
-    encInfo.set(xmlBytes, 8);
-
     const origSize = plainBytes.length;
     const numSegs = Math.ceil(origSize / segmentSize);
     const encSegs = [];
@@ -3347,67 +3478,100 @@ async function encryptXlsxWithAgilePassword(plaintextArrayBuffer, passwordStr) {
         pOff += part.length;
     }
 
-    // OLE2 compound file with MiniStream for streams < 4096 bytes and dynamic multi-sector FAT
+    const hmacKey = crypto.getRandomValues(new Uint8Array(64));
+    const hmacKeyIv = new Uint8Array(await crypto.subtle.digest('SHA-512', concatUint8(saltData, new Uint8Array([0x5f, 0xb2, 0xad, 0x01, 0x0c, 0xb9, 0xe1, 0xf6])))).subarray(0, 16);
+    const encHmacKey = await aesCbcEncryptNoPad(secretKey, hmacKeyIv, hmacKey);
+    const cryptoHmacKey = await crypto.subtle.importKey('raw', hmacKey, { name: 'HMAC', hash: 'SHA-512' }, false, ['sign']);
+    const hmacVal = new Uint8Array(await crypto.subtle.sign('HMAC', cryptoHmacKey, encPkg));
+    const hmacValIv = new Uint8Array(await crypto.subtle.digest('SHA-512', concatUint8(saltData, new Uint8Array([0xa0, 0x67, 0x7f, 0x02, 0xb2, 0x2c, 0x84, 0x33])))).subarray(0, 16);
+    const encHmacVal = await aesCbcEncryptNoPad(secretKey, hmacValIv, hmacVal);
+
+    const xmlStr =
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+        '<encryption xmlns="http://schemas.microsoft.com/office/2006/encryption" ' +
+        'xmlns:p="http://schemas.microsoft.com/office/2006/keyEncryptor/password">' +
+        `<keyData saltSize="16" blockSize="16" keyBits="256" hashSize="64" ` +
+        `cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512" ` +
+        `saltValue="${uint8ToBase64(saltData)}"/>` +
+        `<dataIntegrity encryptedHmacKey="${uint8ToBase64(encHmacKey)}" encryptedHmacValue="${uint8ToBase64(encHmacVal)}"/>` +
+        '<keyEncryptors>' +
+        '<keyEncryptor uri="http://schemas.microsoft.com/office/2006/keyEncryptor/password">' +
+        `<p:encryptedKey spinCount="${spinCount}" saltSize="16" blockSize="16" keyBits="256" hashSize="64" ` +
+        `cipherAlgorithm="AES" cipherChaining="ChainingModeCBC" hashAlgorithm="SHA512" ` +
+        `saltValue="${uint8ToBase64(saltKey)}" ` +
+        `encryptedVerifierHashInput="${uint8ToBase64(encVerifierInput)}" ` +
+        `encryptedVerifierHashValue="${uint8ToBase64(encVerifierValue)}" ` +
+        `encryptedKeyValue="${uint8ToBase64(encKeyValue)}" verifierHashSize="64"/>` +
+        '</keyEncryptor>' +
+        '</keyEncryptors>' +
+        '</encryption>';
+
+    const xmlBytes = new TextEncoder().encode(xmlStr);
+    const encInfo = new Uint8Array(8 + xmlBytes.length);
+    const eiView = new DataView(encInfo.buffer);
+    eiView.setUint16(0, 4, true);
+    eiView.setUint16(2, 4, true);
+    eiView.setUint32(4, 0x40, true);
+    encInfo.set(xmlBytes, 8);
+
     const secSize = 512;
     const miniSecSize = 64;
     const ENDOFCHAIN = 0xFFFFFFFE;
     const FREESECT = 0xFFFFFFFF;
     const FATSECT = 0xFFFFFFFD;
 
-    const useMiniForEncInfo = encInfo.length < 4096;
-    const encInfoMiniSecs = useMiniForEncInfo ? Math.ceil(encInfo.length / miniSecSize) : 0;
-    const miniStreamSize = encInfoMiniSecs * miniSecSize;
-    const miniStreamSecs = useMiniForEncInfo ? Math.ceil(miniStreamSize / secSize) : 0;
-    const miniFatSecs = useMiniForEncInfo ? 1 : 0;
+    const encInfoMini = encInfo.length < 4096;
+    const encPkgMini = encPkg.length < 4096;
 
-    const encInfoRegSecs = useMiniForEncInfo ? 0 : Math.ceil(encInfo.length / secSize);
-    const encPkgSecs = Math.ceil(Math.max(4096, encPkg.length) / secSize);
+    const miniChunks = [];
+    let miniCursor = 0;
+    const miniFatEntries = [];
+
+    function allocMini(bytes) {
+        const start = miniCursor;
+        const cnt = Math.ceil(bytes.length / miniSecSize);
+        for (let i = 0; i < cnt; i++) {
+            miniFatEntries.push((i + 1 < cnt) ? (miniCursor + 1) : ENDOFCHAIN);
+            miniCursor++;
+        }
+        const padded = new Uint8Array(cnt * miniSecSize);
+        padded.set(bytes, 0);
+        miniChunks.push(padded);
+        return start;
+    }
+
+    const encInfoMiniStart = encInfoMini ? allocMini(encInfo) : 0;
+    const encPkgMiniStart = encPkgMini ? allocMini(encPkg) : 0;
+
+    const miniStreamSize = miniCursor * miniSecSize;
+    const miniStreamSecs = miniStreamSize > 0 ? Math.ceil(miniStreamSize / secSize) : 0;
+    const miniFatSecs = miniFatEntries.length > 0 ? Math.ceil(miniFatEntries.length / 128) : 0;
+    const encInfoRegSecs = encInfoMini ? 0 : Math.ceil(encInfo.length / secSize);
+    const encPkgRegSecs = encPkgMini ? 0 : Math.ceil(encPkg.length / secSize);
 
     const dirSecIdx = 0;
     let cursor = 1;
-    const miniFatStart = useMiniForEncInfo ? cursor : ENDOFCHAIN;
+    const miniFatStart = miniFatSecs > 0 ? cursor : ENDOFCHAIN;
     cursor += miniFatSecs;
-    const miniStreamStart = useMiniForEncInfo ? cursor : ENDOFCHAIN;
+    const miniStreamStart = miniStreamSecs > 0 ? cursor : ENDOFCHAIN;
     cursor += miniStreamSecs;
-    const encInfoRegStart = useMiniForEncInfo ? 0 : cursor;
+    const encInfoRegStart = encInfoMini ? encInfoMiniStart : cursor;
     cursor += encInfoRegSecs;
-    const encPkgStart = cursor;
-    cursor += encPkgSecs;
+    const encPkgRegStart = encPkgMini ? encPkgMiniStart : cursor;
+    cursor += encPkgRegSecs;
 
     let numFatSecs = 1;
-    while (Math.ceil((cursor + numFatSecs) / 128) > numFatSecs) {
-        numFatSecs++;
-    }
+    while (Math.ceil((cursor + numFatSecs) / 128) > numFatSecs) numFatSecs++;
     const fatStart = cursor;
     const totalSecs = cursor + numFatSecs;
 
     const fat = new Array(numFatSecs * 128).fill(FREESECT);
     fat[dirSecIdx] = ENDOFCHAIN;
-    if (useMiniForEncInfo) {
-        for (let i = 0; i < miniFatSecs; i++) {
-            fat[miniFatStart + i] = (i + 1 < miniFatSecs) ? (miniFatStart + i + 1) : ENDOFCHAIN;
-        }
-        for (let i = 0; i < miniStreamSecs; i++) {
-            fat[miniStreamStart + i] = (i + 1 < miniStreamSecs) ? (miniStreamStart + i + 1) : ENDOFCHAIN;
-        }
-    } else {
-        for (let i = 0; i < encInfoRegSecs; i++) {
-            fat[encInfoRegStart + i] = (i + 1 < encInfoRegSecs) ? (encInfoRegStart + i + 1) : ENDOFCHAIN;
-        }
-    }
-    for (let i = 0; i < encPkgSecs; i++) {
-        fat[encPkgStart + i] = (i + 1 < encPkgSecs) ? (encPkgStart + i + 1) : ENDOFCHAIN;
-    }
-    for (let i = 0; i < numFatSecs; i++) {
-        fat[fatStart + i] = FATSECT;
-    }
-
-    const miniFat = new Array(128).fill(FREESECT);
-    if (useMiniForEncInfo) {
-        for (let i = 0; i < encInfoMiniSecs; i++) {
-            miniFat[i] = (i + 1 < encInfoMiniSecs) ? (i + 1) : ENDOFCHAIN;
-        }
-    }
+    for (let i = 0; i < miniFatSecs; i++) fat[miniFatStart + i] = (i + 1 < miniFatSecs) ? (miniFatStart + i + 1) : ENDOFCHAIN;
+    for (let i = 0; i < miniStreamSecs; i++) fat[miniStreamStart + i] = (i + 1 < miniStreamSecs) ? (miniStreamStart + i + 1) : ENDOFCHAIN;
+    for (let i = 0; i < encInfoRegSecs; i++) fat[encInfoRegStart + i] = (i + 1 < encInfoRegSecs) ? (encInfoRegStart + i + 1) : ENDOFCHAIN;
+    for (let i = 0; i < encPkgRegSecs; i++) fat[encPkgRegStart + i] = (i + 1 < encPkgRegSecs) ? (encPkgRegStart + i + 1) : ENDOFCHAIN;
+    for (let i = 0; i < numFatSecs; i++) fat[fatStart + i] = FATSECT;
 
     function makeDirEntry(name, etype, startSec, size, sidLeft, sidRight, sidChild) {
         const utf16 = passwordToUtf16LeBytes(name + String.fromCharCode(0));
@@ -3429,7 +3593,7 @@ async function encryptXlsxWithAgilePassword(plaintextArrayBuffer, passwordStr) {
     const dirSec = new Uint8Array(512);
     dirSec.set(makeDirEntry('Root Entry', 5, miniStreamStart, miniStreamSize, FREESECT, FREESECT, 2), 0);
     dirSec.set(makeDirEntry('EncryptionInfo', 2, encInfoRegStart, encInfo.length, FREESECT, FREESECT, FREESECT), 128);
-    dirSec.set(makeDirEntry('EncryptedPackage', 2, encPkgStart, encPkg.length, 1, FREESECT, FREESECT), 256);
+    dirSec.set(makeDirEntry('EncryptedPackage', 2, encPkgRegStart, encPkg.length, 1, FREESECT, FREESECT), 256);
 
     const hdr = new Uint8Array(512);
     hdr.set([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1], 0);
@@ -3452,16 +3616,17 @@ async function encryptXlsxWithAgilePassword(plaintextArrayBuffer, passwordStr) {
     const out = new Uint8Array(512 + totalSecs * 512);
     out.set(hdr, 0);
     out.set(dirSec, 512 * (1 + dirSecIdx));
-    if (useMiniForEncInfo) {
-        const mfBuf = new Uint8Array(512);
+    if (miniFatSecs > 0) {
+        const mfBuf = new Uint8Array(miniFatSecs * 512);
+        mfBuf.fill(0xFF);
         const mfView = new DataView(mfBuf.buffer);
-        for (let i = 0; i < 128; i++) mfView.setUint32(i * 4, miniFat[i] >>> 0, true);
+        for (let i = 0; i < miniFatEntries.length; i++) mfView.setUint32(i * 4, miniFatEntries[i] >>> 0, true);
         out.set(mfBuf, 512 * (1 + miniFatStart));
-        out.set(encInfo, 512 * (1 + miniStreamStart));
-    } else {
-        out.set(encInfo, 512 * (1 + encInfoRegStart));
+        let mPos = 512 * (1 + miniStreamStart);
+        for (const mc of miniChunks) { out.set(mc, mPos); mPos += mc.length; }
     }
-    out.set(encPkg, 512 * (1 + encPkgStart));
+    if (!encInfoMini) out.set(encInfo, 512 * (1 + encInfoRegStart));
+    if (!encPkgMini) out.set(encPkg, 512 * (1 + encPkgRegStart));
     for (let i = 0; i < numFatSecs; i++) {
         const fBuf = new Uint8Array(512);
         const fView = new DataView(fBuf.buffer);
@@ -3581,10 +3746,10 @@ function buildOrgOplataList(org, filterNumbers = null) {
 
     let targetNumbers = [];
     if (filterNumbers && filterNumbers.length > 0) {
-        targetNumbers = filterNumbers.map(code => {
+        targetNumbers = Array.from(new Set(filterNumbers.map(code => {
             const kInfo = kafMap.get(code);
             return (kInfo && kInfo.file_number) ? kInfo.file_number : code;
-        });
+        })));
     } else {
         targetNumbers = Array.from(allQuarterFileNumbers).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
     }
@@ -3751,11 +3916,207 @@ function exportOplataExcel() {
     XLSX.writeFile(wb, `oplata_${org}_${takrirYear}.xlsx`);
 }
 
+async 
+
+
+function getCloudDbUrl() {
+    try {
+        const params = new URLSearchParams(window.location.search || '');
+        const fromUrl = (params.get('db') || '').trim().replace(/\/+$/, '');
+        if (fromUrl && /^https:\/\//i.test(fromUrl)) {
+            localStorage.setItem('takrir_cloud_db_url', fromUrl);
+            return fromUrl;
+        }
+        return (localStorage.getItem('takrir_cloud_db_url') || DEFAULT_CLOUD_DB_URL || '').trim().replace(/\/+$/, '');
+    } catch (e) {
+        return DEFAULT_CLOUD_DB_URL || '';
+    }
+}
+
+function buildTakrirSnapshotPayload() {
+    const data = {};
+    takrirStore.keys().forEach(k => {
+        if (k && k.startsWith('takrir_') && k !== 'takrir_gh_token') {
+            const val = takrirStore.get(k);
+            if (val !== null && val !== undefined) data[k] = val;
+        }
+    });
+    return {
+        app: 'takrir_cloud_v1',
+        updatedAt: new Date().toISOString(),
+        localStorageData: data
+    };
+}
+
+function applyTakrirSnapshotPayload(parsed) {
+    if (!parsed || !parsed.localStorageData || typeof parsed.localStorageData !== 'object') return false;
+    let changed = false;
+    Object.keys(parsed.localStorageData).forEach(k => {
+        if (k.startsWith('takrir_') && k !== 'takrir_gh_token' && k !== 'takrir_cloud_db_url') {
+            takrirStore.set(k, parsed.localStorageData[k]);
+            changed = true;
+        }
+    });
+    if (changed) {
+        updateTabCounters();
+        renderCurrentView();
+    }
+    return changed;
+}
+
+let __cloudPushTimer = null;
+function scheduleCloudAutoPush() {
+    const dbUrl = getCloudDbUrl();
+    if (!dbUrl) return;
+    clearTimeout(__cloudPushTimer);
+    __cloudPushTimer = setTimeout(() => { pushAllDataToCloud(true); }, 600);
+}
+
+async function pushAllDataToCloud(showFeedback = false) {
+    const payload = buildTakrirSnapshotPayload();
+    const dbUrl = getCloudDbUrl();
+    if (dbUrl) {
+        try {
+            const res = await fetch(`${dbUrl}/takrir_store.json`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (res.ok) {
+                if (showFeedback) showToast('☁️ Firebase базасына сакталды!');
+                return true;
+            }
+            if (res.status === 401 || res.status === 403) {
+                if (showFeedback) showToast('⚠️ Firebase Rules жабык! Console -> Rules ичин true кылып Publish басыңыз.');
+            }
+        } catch (e) {}
+    }
+    try {
+        const fsRes = await fetch(FIRESTORE_DOC_URL, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                fields: {
+                    payload: { stringValue: JSON.stringify(payload) },
+                    updatedAt: { stringValue: payload.updatedAt }
+                }
+            })
+        });
+        if (fsRes.ok) {
+            if (showFeedback) showToast('✅ Булутка сакталды!');
+            return true;
+        }
+    } catch (e) {}
+    if (showFeedback) showToast('⚠️ Булутка сактоодо ката кетти.');
+    return false;
+}
+
+async function pullAllDataFromCloud(showFeedback = false) {
+    const dbUrl = getCloudDbUrl();
+    if (dbUrl) {
+        try {
+            const res = await fetch(`${dbUrl}/takrir_store.json?t=${Date.now()}`);
+            if (res.ok) {
+                const parsed = await res.json();
+                if (parsed && parsed.localStorageData) {
+                    applyTakrirSnapshotPayload(parsed);
+                    if (showFeedback) showToast('✅ Маалыматтар жаңыртылды!');
+                    return true;
+                }
+            }
+        } catch (e) {}
+    }
+    try {
+        const fsRes = await fetch(`${FIRESTORE_DOC_URL}&t=${Date.now()}`);
+        if (fsRes.ok) {
+            const doc = await fsRes.json();
+            const rawStr = doc?.fields?.payload?.stringValue;
+            if (rawStr) {
+                const parsed = JSON.parse(rawStr);
+                if (parsed && parsed.localStorageData) {
+                    applyTakrirSnapshotPayload(parsed);
+                    if (showFeedback) showToast('✅ Маалыматтар жаңыртылды!');
+                    return true;
+                }
+            }
+        }
+    } catch (e) {}
+    if (window.location.protocol === 'http:' || window.location.protocol === 'https:') {
+        try {
+            const res = await fetch(`./takrir_data.json?t=${Date.now()}`);
+            if (res.ok) {
+                const parsed = await res.json();
+                if (parsed && parsed.localStorageData) {
+                    applyTakrirSnapshotPayload(parsed);
+                    return true;
+                }
+            }
+        } catch (e) {}
+    }
+    return false;
+}
+
+function exportAllDataBackup() {
+    try {
+        const payload = {
+            app: 'takrir_backup_v1',
+            exportedAt: new Date().toISOString(),
+            localStorageData: {}
+        };
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith('takrir_')) {
+                payload.localStorageData[k] = localStorage.getItem(k);
+            }
+        }
+        const jsonStr = JSON.stringify(payload);
+        const blob = new Blob([jsonStr], { type: 'application/json;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `takrir_baza_${curatorMode}_${takrirYear}.json`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 20000);
+        showToast('✅ База JSON файл болуп көчүрүлдү! Эми аны башкаларга жөнөтө аласыз.');
+    } catch (e) {
+        showToast('❌ Базаны көчүрүүдө ката кетти.');
+    }
+}
+
+document.getElementById('jsonBackupFileInput')?.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+        const text = await file.text();
+        const parsed = JSON.parse(text);
+        if (!parsed || !parsed.localStorageData || typeof parsed.localStorageData !== 'object') {
+            throw new Error('Туура эмес JSON база файлы.');
+        }
+        const ok = await showInPageConfirm(`«${file.name}» базасын жүктөсөңүз учурдагы маалыматтар жаңыланат. Улантасызбы?`, '📥 Базаны жүктөө');
+        if (!ok) { e.target.value = ''; return; }
+        Object.keys(parsed.localStorageData).forEach(k => {
+            if (k.startsWith('takrir_')) {
+                localStorage.setItem(k, parsed.localStorageData[k]);
+            }
+        });
+        activeProjectId = null;
+        selectedProjectIds.clear();
+        updateTabCounters();
+        renderCurrentView();
+        showToast('✅ База ийгиликтүү жүктөлдү!');
+    } catch (err) {
+        showToast('❌ Ката: ' + (err.message || 'JSON окулган жок'));
+    }
+    e.target.value = '';
+});
+
 async function clearCurrentOrgDatabases() {
     if (!(await showInPageConfirm(`${getOrgLabel(curatorMode)} базасын тазалайсызбы?`))) return;
-    for (let q = 1; q <= 4; q++) localStorage.removeItem(quarterStorageKey(q, curatorMode));
-    localStorage.removeItem(projectsStorageKey(curatorMode));
-    localStorage.removeItem(kaffalaStorageKey(curatorMode));
+    for (let q = 1; q <= 4; q++) takrirStore.remove(quarterStorageKey(q, curatorMode));
+    takrirStore.remove(projectsStorageKey(curatorMode));
+    takrirStore.remove(kaffalaStorageKey(curatorMode));
     localStorage.removeItem(`takrir_tpl_meta_${curatorMode}_${takrirYear}`);
     activeProjectId = null;
     selectedProjectIds.clear();
@@ -3776,7 +4137,8 @@ document.addEventListener("click", e => {
     if (ym && ym.style.display === "block" && !e.target.closest(".year-menu") && !e.target.closest(".profile-year")) ym.style.display = "none";
 });
 
-document.addEventListener("DOMContentLoaded", function() {
+document.addEventListener("DOMContentLoaded", async function() {
+    await takrirStore.initFromIDB();
     restoreTheme();
     const avatar = document.getElementById('userAvatar');
     if (avatar) avatar.src = createAvatar('Т');
@@ -3789,6 +4151,7 @@ document.addEventListener("DOMContentLoaded", function() {
     }
     setCuratorMode(curatorMode);
     setFileFilter(fileFilter);
+    pullAllDataFromCloud(false);
 });
 </script>
 </body>
